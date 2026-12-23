@@ -641,7 +641,13 @@
       'Date_heure': new Date().toISOString(),
       'Type': type,
       'Valeur': valeur,
+      // Écrit sous les deux orthographes : SheetsAPI.appendRow ne retient que
+      // les clés qui correspondent à un en-tête réel du Sheet et ignore les
+      // autres silencieusement — si la colonne a été créée "Catégorie" (avec
+      // accent, comme Enfant_Infos) plutôt que "Categorie", la valeur est
+      // quand même écrite au bon endroit, sans dépendre de l'orthographe exacte.
       'Categorie': categorie || '',
+      'Catégorie': categorie || '',
       'Saisi_par': user ? (user.name || user.email) : '',
       'Episode_ID': episode['ID']
     });
@@ -909,7 +915,25 @@
   function getObservationEntries(entries) {
     return entries
       .filter((e) => e['Type'] === 'Observation')
-      .map((e) => ({ time: DateUtils.parseDate(e['Date_heure']), text: e['Valeur'] || '', categorie: e['Categorie'] || '' }))
+      .map((e) => {
+        // Tolère que la colonne du Sheet réel s'appelle "Catégorie" (avec
+        // accent, comme Enfant_Infos) plutôt que "Categorie" : on cherche la
+        // clé de la ligne qui correspond une fois accents/casse/espaces
+        // normalisés, plutôt que d'exiger la clé 'Categorie' exacte.
+        const categorieKey = Object.keys(e).find((k) => normalizeCategoryKey(k) === 'categorie');
+        const categorie = categorieKey ? (e[categorieKey] || '') : '';
+        // TEMPORAIRE (diagnostic) — à retirer une fois confirmé que la
+        // catégorie remonte bien jusqu'au pictogramme du graphique.
+        if (e['Valeur']) {
+          console.log('[DEBUG Categorie observation]', {
+            Valeur: e['Valeur'],
+            categorieKey,
+            categorieValue: categorie,
+            rawKeys: Object.keys(e)
+          });
+        }
+        return { time: DateUtils.parseDate(e['Date_heure']), text: e['Valeur'] || '', categorie };
+      })
       .filter((o) => o.time)
       .sort((a, b) => a.time - b.time);
   }
@@ -947,8 +971,22 @@
     'Douleur/Plainte': '😣',
     'Autre': '📝'
   };
+  // Normalise une clé de catégorie (accents, casse, espaces superflus) pour
+  // ne pas dépendre d'une correspondance strictement exacte avec les
+  // libellés du menu déroulant — utile si la valeur stockée ou le nom de la
+  // colonne du Sheet diffère légèrement (accent, casse, espace en trop).
+  function normalizeCategoryKey(value) {
+    return String(value || '')
+      .normalize('NFD').replace(/[̀-ͯ]/g, '')
+      .trim()
+      .toLowerCase();
+  }
+  const CATEGORY_ICONS_BY_NORMALIZED_KEY = OBSERVATION_CATEGORIES.reduce((map, c) => {
+    map[normalizeCategoryKey(c)] = CATEGORY_ICONS[c];
+    return map;
+  }, {});
   function observationIcon(categorie) {
-    return CATEGORY_ICONS[categorie] || CATEGORY_ICONS['Autre'];
+    return CATEGORY_ICONS_BY_NORMALIZED_KEY[normalizeCategoryKey(categorie)] || CATEGORY_ICONS['Autre'];
   }
 
   // Plage temporelle couverte par le rapport : de l'ouverture du dossier à
@@ -1105,7 +1143,13 @@
       // le temps ; si même les deux lanes restent trop proches, on tasse
       // légèrement sur l'axe X plutôt que de les superposer.
       const obsPoints = observations
-        .map((o) => ({ time: o.time.getTime(), icon: observationIcon(o.categorie) }))
+        .map((o) => {
+          const icon = observationIcon(o.categorie);
+          // TEMPORAIRE (diagnostic) — à retirer une fois confirmé que le bon
+          // pictogramme ressort pour chaque observation du graphique.
+          console.log('[DEBUG Categorie -> icone graphique]', { text: o.text, categorie: o.categorie, icon });
+          return { time: o.time.getTime(), icon };
+        })
         .sort((a, b) => a.time - b.time);
       const obsIconPlugin = {
         id: 'obsIcons',
