@@ -545,6 +545,9 @@
 
         <form id="enfant-suivi-obs-form" class="quick-add-form">
           <input type="text" id="enfant-suivi-obs-valeur" placeholder="Observation (ex. régurgite, refuse de manger…)" required />
+          <select id="enfant-suivi-obs-categorie">
+            ${OBSERVATION_CATEGORIES.map((c) => `<option value="${c}">${c}</option>`).join('')}
+          </select>
           <button type="submit" class="btn">Ajouter une observation</button>
         </form>
 
@@ -630,7 +633,7 @@
     return `dans ${remaining} (${timeLabel})`;
   }
 
-  async function addSuiviEntry(episode, type, valeur) {
+  async function addSuiviEntry(episode, type, valeur, categorie) {
     const id = await nextId(SHEET_SUIVI_MALADIE);
     const user = Auth.getUser();
     await SheetsAPI.appendRow(SHEET_SUIVI_MALADIE, {
@@ -638,6 +641,7 @@
       'Date_heure': new Date().toISOString(),
       'Type': type,
       'Valeur': valeur,
+      'Categorie': categorie || '',
       'Saisi_par': user ? (user.name || user.email) : '',
       'Episode_ID': episode['ID']
     });
@@ -720,6 +724,7 @@
   async function onAddObs(e, container, episode) {
     e.preventDefault();
     const input = container.querySelector('#enfant-suivi-obs-valeur');
+    const categorieSelect = container.querySelector('#enfant-suivi-obs-categorie');
     const valeur = input.value.trim();
     if (!valeur) return;
 
@@ -727,7 +732,7 @@
     submitBtn.disabled = true;
 
     try {
-      await addSuiviEntry(episode, 'Observation', valeur);
+      await addSuiviEntry(episode, 'Observation', valeur, categorieSelect.value);
       await renderSuivi(container);
     } catch (err) {
       console.error(err);
@@ -904,24 +909,9 @@
   function getObservationEntries(entries) {
     return entries
       .filter((e) => e['Type'] === 'Observation')
-      .map((e) => ({ time: DateUtils.parseDate(e['Date_heure']), text: e['Valeur'] || '' }))
+      .map((e) => ({ time: DateUtils.parseDate(e['Date_heure']), text: e['Valeur'] || '', categorie: e['Categorie'] || '' }))
       .filter((o) => o.time)
       .sort((a, b) => a.time - b.time);
-  }
-
-  // Même logique d'alternance que le blocage visuel des boutons "Donner X"
-  // (computeMedStatus) : on la réutilise pour déterminer, parmi les deux
-  // médicaments, lequel sera autorisé en premier (et depuis quand/jusqu'à).
-  function computeNextMedInfo(entries, now) {
-    let best = null;
-    ['Dafalgan', 'Algifor'].forEach((med) => {
-      const status = computeMedStatus(entries, med, now);
-      const atMs = status.ok ? now.getTime() : status.nextAllowed.getTime();
-      if (!best || atMs < best.atMs) {
-        best = { med, atMs, ok: status.ok, nextAllowed: status.nextAllowed };
-      }
-    });
-    return best;
   }
 
   function computeSummaryFacts(episode, entries, now) {
@@ -931,25 +921,34 @@
     const currentTemp = temps.length ? temps[temps.length - 1] : null;
     const maxTemp = temps.reduce((max, t) => (!max || t.value > max.value ? t : max), null);
     const lastMed = meds.length ? meds[meds.length - 1] : null;
-    const nextMed = computeNextMedInfo(entries, now);
 
     const openTime = DateUtils.parseDate(episode['Date_ouverture']) || now;
     const endTime = episode['Date_fermeture'] ? (DateUtils.parseDate(episode['Date_fermeture']) || now) : now;
     const durationMs = endTime.getTime() - openTime.getTime();
 
-    return { currentTemp, maxTemp, lastMed, nextMed, durationMs };
+    return { currentTemp, maxTemp, lastMed, durationMs };
   }
 
-  // Déduit un pictogramme/couleur à partir du texte libre de l'observation.
-  // Reste volontairement sobre (pas d'emoji "toilette") puisque le dossier
-  // peut être partagé avec le médecin traitant.
-  function categorizeObservation(text) {
-    const t = String(text || '').toLowerCase();
-    if (/tousse|toux/.test(t)) return { emoji: '🤧', color: '#0ea5e9' };
-    if (/vomi|r[ée]gurgit/.test(t)) return { emoji: '🤮', color: '#16a34a' };
-    if (/refuse|refus|mange pas|n'a pas mang[ée]|app[ée]tit/.test(t)) return { emoji: '🍽️', color: '#f59e0b' };
-    if (/dort|dormi|sommeil|sieste|fatigue|somnole/.test(t)) return { emoji: '😴', color: '#8b5cf6' };
-    return { emoji: '📝', color: '#6b7280' };
+  // Pictogramme FIXE par catégorie (pas de déduction depuis le texte libre) —
+  // la catégorie est choisie explicitement dans le formulaire de saisie d'une
+  // observation (champ "Categorie" dans Enfant_Suivi_Maladie).
+  const OBSERVATION_CATEGORIES = [
+    'Repas', 'Toilettes', 'Vomi', 'Bain/Douche', 'Soins/Médicament',
+    'Sommeil', 'Toux/Respiration', 'Douleur/Plainte', 'Autre'
+  ];
+  const CATEGORY_ICONS = {
+    'Repas': '🍽️',
+    'Toilettes': '🚽',
+    'Vomi': '🤮',
+    'Bain/Douche': '🛁',
+    'Soins/Médicament': '💊',
+    'Sommeil': '😴',
+    'Toux/Respiration': '🤧',
+    'Douleur/Plainte': '😣',
+    'Autre': '📝'
+  };
+  function observationIcon(categorie) {
+    return CATEGORY_ICONS[categorie] || CATEGORY_ICONS['Autre'];
   }
 
   // Plage temporelle couverte par le rapport : de l'ouverture du dossier à
@@ -1025,12 +1024,13 @@
     return days;
   }
 
-  // ---- Rendu des deux visuels (graphique température, frise symptômes) en
-  // image : un <canvas> hors-écran dessiné de façon synchrone (animation
-  // désactivée), puis exporté en PNG et inséré dans le PDF via addImage.
-  // Cette approche contourne la limite de jsPDF à ne savoir afficher que des
-  // caractères Latin-1 (les pictogrammes/emoji ne passeraient pas en texte
-  // jsPDF direct, mais s'affichent normalement dans un <canvas> du navigateur. ----
+  // ---- Rendu du graphique de température (incluant les pictogrammes
+  // d'observations, sous la courbe) en image : un <canvas> hors-écran
+  // dessiné de façon synchrone (animation désactivée), puis exporté en PNG
+  // et inséré dans le PDF via addImage. Cette approche contourne la limite
+  // de jsPDF à ne savoir afficher que des caractères Latin-1 (les
+  // pictogrammes/emoji ne passeraient pas en texte jsPDF direct, mais
+  // s'affichent normalement dans un <canvas> du navigateur). ----
 
   function createOffscreenCanvas(widthPx, heightPx) {
     const canvas = document.createElement('canvas');
@@ -1044,9 +1044,11 @@
   }
 
   const CHART_PX_WIDTH = 1200;
-  const CHART_PX_HEIGHT = 480;
+  // +50px par rapport à la hauteur "graphique seul" : réservés en bas (voir
+  // layout.padding.bottom plus bas) pour la bande de pictogrammes d'observations.
+  const CHART_PX_HEIGHT = 530;
 
-  function buildTemperatureChartImage(ChartCtor, temps, meds, domain) {
+  function buildTemperatureChartImage(ChartCtor, temps, meds, observations, domain) {
     if (!domain || temps.length === 0) return null;
 
     const canvas = createOffscreenCanvas(CHART_PX_WIDTH, CHART_PX_HEIGHT);
@@ -1090,6 +1092,41 @@
             if (!d) return;
             const offset = 16 + (i % 2) * 22;
             ctx.fillText(`💊 ${d.name}`, point.x, point.y - offset);
+          });
+          ctx.restore();
+        }
+      };
+
+      // Pictogrammes d'observation (Type = "Observation") sous la courbe,
+      // dans la bande réservée par layout.padding.bottom — uniquement le
+      // pictogramme (pas de texte : le détail reste dans la liste
+      // chronologique plus bas, pour éviter la surcharge visuelle). Deux
+      // "lanes" verticales pour espacer les pictogrammes trop proches dans
+      // le temps ; si même les deux lanes restent trop proches, on tasse
+      // légèrement sur l'axe X plutôt que de les superposer.
+      const obsPoints = observations
+        .map((o) => ({ time: o.time.getTime(), icon: observationIcon(o.categorie) }))
+        .sort((a, b) => a.time - b.time);
+      const obsIconPlugin = {
+        id: 'obsIcons',
+        afterDraw(c) {
+          if (obsPoints.length === 0) return;
+          const ctx = c.ctx;
+          const xScale = c.scales.x;
+          const laneY = [CHART_PX_HEIGHT - 34, CHART_PX_HEIGHT - 14];
+          const minGapPx = 26;
+          const laneLastX = [-Infinity, -Infinity];
+
+          ctx.save();
+          ctx.font = '22px sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          obsPoints.forEach((pt) => {
+            const targetX = xScale.getPixelForValue(pt.time);
+            const lane = laneLastX[0] <= laneLastX[1] ? 0 : 1;
+            const x = Math.max(targetX, laneLastX[lane] + minGapPx);
+            laneLastX[lane] = x;
+            ctx.fillText(pt.icon, x, laneY[lane]);
           });
           ctx.restore();
         }
@@ -1142,7 +1179,7 @@
         options: {
           responsive: false,
           animation: false,
-          layout: { padding: { top: 40, right: 20, left: 8, bottom: 4 } },
+          layout: { padding: { top: 40, right: 20, left: 8, bottom: 54 } },
           scales: {
             x: {
               type: 'linear',
@@ -1165,88 +1202,12 @@
             tooltip: { enabled: false }
           }
         },
-        plugins: [medLabelPlugin]
+        plugins: [medLabelPlugin, obsIconPlugin]
       });
 
       return { dataUrl: canvas.toDataURL('image/png', 1.0), pxWidth: CHART_PX_WIDTH, pxHeight: CHART_PX_HEIGHT };
     } finally {
       if (chart) chart.destroy();
-      canvas.remove();
-    }
-  }
-
-  const TIMELINE_PX_WIDTH = 1200;
-  const TIMELINE_PX_HEIGHT = 280;
-
-  function buildSymptomTimelineImage(observations, domain) {
-    if (!domain || observations.length === 0) return null;
-
-    const canvas = createOffscreenCanvas(TIMELINE_PX_WIDTH, TIMELINE_PX_HEIGHT);
-    try {
-      const ctx = canvas.getContext('2d');
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, TIMELINE_PX_WIDTH, TIMELINE_PX_HEIGHT);
-
-      const marginLeft = 40;
-      const marginRight = 40;
-      const lineY = TIMELINE_PX_HEIGHT / 2;
-      const innerWidth = TIMELINE_PX_WIDTH - marginLeft - marginRight;
-
-      ctx.strokeStyle = '#9ca3af';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(marginLeft, lineY);
-      ctx.lineTo(TIMELINE_PX_WIDTH - marginRight, lineY);
-      ctx.stroke();
-
-      const span = (domain.max - domain.min) || 1;
-      const sorted = [...observations].sort((a, b) => a.time - b.time);
-      const laneLastX = { above1: -Infinity, below1: -Infinity };
-      const minGap = 95;
-
-      sorted.forEach((obs, i) => {
-        const x = marginLeft + ((obs.time.getTime() - domain.min) / span) * innerWidth;
-        const wantAbove = i % 2 === 0;
-        const primaryLane = wantAbove ? 'above1' : 'below1';
-        const closeToPrevious = (x - laneLastX[primaryLane]) < minGap;
-        const isAbove = wantAbove;
-        const tier = closeToPrevious ? 2 : 1;
-        laneLastX[primaryLane] = x;
-
-        const dir = isAbove ? -1 : 1;
-        const stemLen = 18 * tier;
-        const { emoji, color } = categorizeObservation(obs.text);
-
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.moveTo(x, lineY);
-        ctx.lineTo(x, lineY + dir * stemLen);
-        ctx.stroke();
-
-        ctx.fillStyle = color;
-        ctx.beginPath();
-        ctx.arc(x, lineY, 6, 0, Math.PI * 2);
-        ctx.fill();
-
-        const emojiY = lineY + dir * (stemLen + 14);
-        ctx.textAlign = 'center';
-        ctx.font = '22px sans-serif';
-        ctx.fillText(emoji, x, emojiY);
-
-        const timeLabel = formatHourLabel(obs.time);
-        const shortText = obs.text.length > 20 ? `${obs.text.slice(0, 19)}…` : obs.text;
-        const timeY = emojiY + dir * 22;
-        ctx.font = '600 15px sans-serif';
-        ctx.fillStyle = '#374151';
-        ctx.fillText(timeLabel, x, timeY);
-        ctx.font = '13px sans-serif';
-        ctx.fillStyle = '#6b7280';
-        ctx.fillText(shortText, x, timeY + dir * 18);
-      });
-
-      return { dataUrl: canvas.toDataURL('image/png', 1.0), pxWidth: TIMELINE_PX_WIDTH, pxHeight: TIMELINE_PX_HEIGHT };
-    } finally {
       canvas.remove();
     }
   }
@@ -1347,11 +1308,6 @@
     summaryLines.push(summary.lastMed
       ? `Dernier médicament donné : ${summary.lastMed.name} (${formatHourLabel(summary.lastMed.time)})`
       : 'Dernier médicament donné : aucun');
-    if (summary.nextMed) {
-      summaryLines.push(summary.nextMed.ok
-        ? `Prochain médicament autorisé : ${summary.nextMed.med} — disponible maintenant`
-        : `Prochain médicament autorisé : ${summary.nextMed.med} — à partir de ${formatHourLabel(summary.nextMed.nextAllowed)}`);
-    }
 
     sectionTitle('Résumé');
     doc.setFont('helvetica', 'normal');
@@ -1370,7 +1326,8 @@
     });
     y += summaryBoxHeight + 10;
 
-    // ---- 2. Graphique de température ----
+    // ---- 2. Graphique de température (pictogrammes d'observations fusionnés
+    // sous la courbe — voir buildTemperatureChartImage/obsIconPlugin) ----
     const temps = getTempEntries(entries);
     const meds = getMedEntries(entries);
     const observations = getObservationEntries(entries);
@@ -1378,9 +1335,9 @@
 
     sectionTitle('Évolution de la température');
     if (temps.length > 0 && ChartCtor) {
-      const chartImage = buildTemperatureChartImage(ChartCtor, temps, meds, domain);
+      const chartImage = buildTemperatureChartImage(ChartCtor, temps, meds, observations, domain);
       if (chartImage) {
-        addImageFitWidth(chartImage.dataUrl, chartImage.pxWidth, chartImage.pxHeight, 85);
+        addImageFitWidth(chartImage.dataUrl, chartImage.pxWidth, chartImage.pxHeight, 90);
       }
     } else {
       doc.setFont('helvetica', 'italic');
@@ -1390,22 +1347,7 @@
       y += 10;
     }
 
-    // ---- 3. Frise chronologique des symptômes ----
-    sectionTitle('Symptômes et observations');
-    if (observations.length > 0) {
-      const timelineImage = buildSymptomTimelineImage(observations, domain);
-      if (timelineImage) {
-        addImageFitWidth(timelineImage.dataUrl, timelineImage.pxWidth, timelineImage.pxHeight, 50);
-      }
-    } else {
-      doc.setFont('helvetica', 'italic');
-      doc.setFontSize(10);
-      ensureSpace(7);
-      doc.text('Aucune observation enregistrée.', marginX, y);
-      y += 10;
-    }
-
-    // ---- 4. Synthèse par jour (si l'épisode dure plus d'un jour) ----
+    // ---- 3. Synthèse par jour (si l'épisode dure plus d'un jour) ----
     const dailySynthesis = computeDailySynthesis(entries, domain);
     if (dailySynthesis.length > 1) {
       sectionTitle('Synthèse par jour');
@@ -1413,18 +1355,31 @@
       const col = { date: marginX, temp: marginX + 38, dafalgan: marginX + 64, algifor: marginX + 90, note: marginX + 116 };
       const noteWidth = pageWidth - marginX - col.note;
 
+      // Toutes les lignes (en-tête comme jours) suivent le même modèle de
+      // boîte : "y" est le HAUT de la ligne, le texte est posé à
+      // y + baselineOffset, et la ligne de séparation (ou le bas de la
+      // bande grisée de l'en-tête) est tracée exactement à y + hauteur —
+      // bordures et contenu restent ainsi alignés quel que soit le nombre
+      // de lignes de la colonne "Alimentation / sommeil".
+      const lineHeight = 4.5;
+      const baselineOffset = 4;
+      const rowPaddingBottom = 2;
+      const rowHeightFor = (nLines) => Math.max(1, nLines) * lineHeight + rowPaddingBottom;
+
       function drawDayHeaderRow() {
-        ensureSpace(8);
+        const h = rowHeightFor(1);
+        ensureSpace(h);
         doc.setFont('helvetica', 'bold');
         doc.setFontSize(9);
         doc.setFillColor(240, 241, 243);
-        doc.rect(marginX, y - 4.5, contentWidth, 7, 'F');
-        doc.text('Jour', col.date, y);
-        doc.text('Temp. max', col.temp, y);
-        doc.text('Dafalgan', col.dafalgan, y);
-        doc.text('Algifor', col.algifor, y);
-        doc.text('Alimentation / sommeil', col.note, y);
-        y += 6.5;
+        doc.rect(marginX, y, contentWidth, h, 'F');
+        const textY = y + baselineOffset;
+        doc.text('Jour', col.date, textY);
+        doc.text('Temp. max', col.temp, textY);
+        doc.text('Dafalgan', col.dafalgan, textY);
+        doc.text('Algifor', col.algifor, textY);
+        doc.text('Alimentation / sommeil', col.note, textY);
+        y += h;
       }
 
       drawDayHeaderRow();
@@ -1432,28 +1387,27 @@
         doc.setFont('helvetica', 'normal');
         doc.setFontSize(9);
         const noteLines = day.noteLine ? doc.splitTextToSize(day.noteLine, noteWidth) : [''];
-        const rowHeight = Math.max(6, noteLines.length * 4.5 + 1.5);
-        ensureSpace(rowHeight);
+        const h = rowHeightFor(noteLines.length);
+        ensureSpace(h);
 
-        doc.text(day.label, col.date, y);
-        doc.text(day.maxTemp !== null ? formatTempLabel(day.maxTemp) : '—', col.temp, y);
-        doc.text(String(day.dafalganCount), col.dafalgan, y);
-        doc.text(String(day.algiforCount), col.algifor, y);
-        let noteY = y;
-        noteLines.forEach((line) => {
-          doc.text(line, col.note, noteY);
-          noteY += 4.5;
+        const textY = y + baselineOffset;
+        doc.text(day.label, col.date, textY);
+        doc.text(day.maxTemp !== null ? formatTempLabel(day.maxTemp) : '—', col.temp, textY);
+        doc.text(String(day.dafalganCount), col.dafalgan, textY);
+        doc.text(String(day.algiforCount), col.algifor, textY);
+        noteLines.forEach((line, i) => {
+          doc.text(line, col.note, textY + i * lineHeight);
         });
 
-        y += rowHeight;
+        y += h;
         doc.setDrawColor(230);
         doc.setLineWidth(0.2);
-        doc.line(marginX, y - 2, pageWidth - marginX, y - 2);
+        doc.line(marginX, y, pageWidth - marginX, y);
       });
       y += 6;
     }
 
-    // ---- 5. Détail chronologique (liste existante, inchangée) ----
+    // ---- 4. Détail chronologique (liste existante, inchangée) ----
     sectionTitle('Détail chronologique');
 
     doc.setFont('helvetica', 'normal');
