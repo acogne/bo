@@ -1,0 +1,118 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"></head>
+<body>
+<div id="app-content"></div>
+<script>
+  const Auth = { getUser: () => ({ name: 'Test User', email: 't@example.com' }), getAccessToken: () => 'fake' };
+
+  // Hypothèse testée : la colonne réelle du Sheet s'appelle "Catégorie"
+  // (avec accent, comme Enfant_Infos) et non "Categorie" (sans accent) tel
+  // qu'écrit initialement par le code. Le mock d'appendRow reproduit le
+  // comportement RÉEL de SheetsAPI.appendRow : il ne retient, pour chaque
+  // ligne ajoutée, que les clés qui correspondent à un en-tête déclaré —
+  // les autres clés du rowObject sont silencieusement ignorées.
+  const MOCK_DB = {
+    Enfant_Maladie_Episodes: {
+      headers: ['ID','Date_ouverture','Date_fermeture','Statut','Saisi_par'],
+      rows: [{ ID: 1, Date_ouverture: '2026-09-06T08:00:00.000Z', Date_fermeture: '', Statut: 'Ouvert', Saisi_par: 'Test User' }]
+    },
+    Enfant_Suivi_Maladie: {
+      headers: ['ID','Date_heure','Type','Valeur','Catégorie','Saisi_par','Episode_ID'],
+      rows: [
+        { ID: 1, Date_heure: '2026-09-06T08:30:00.000Z', Type: 'Température', Valeur: '38.5', Catégorie: '', Saisi_par: 'Arnaud', Episode_ID: 1 }
+      ]
+    },
+    Enfant_Profil: {
+      headers: ['Nom','Date_naissance','Adresse','Pere_nom','Pere_tel','Mere_nom','Mere_tel'],
+      rows: [{ Nom: 'Romy Cogné', Date_naissance: '08/09/2023', Adresse: '1236 Cartigny', Pere_nom: 'Arnaud Cogne', Pere_tel: '079 261 72 69', Mere_nom: 'Marjorie Théry', Mere_tel: '078 851 66 16' }]
+    },
+    Enfant_Evenements: { headers: ['ID','Date','Heure','Type','Description','Lieu','Rappel_agenda'], rows: [] },
+    Enfant_Garde_Hebdo: { headers: ['Jour','Matin','Après-midi_type'], rows: [] },
+    Enfant_Garde_Rotation: { headers: ['Semaine','Lieu_alternant'], rows: [] },
+    Enfant_Nounou_Absences: { headers: ['ID','Date_début','Date_fin','Motif','Notes'], rows: [] },
+    Enfant_Infos: { headers: ['ID','Catégorie','Élément','Taille_actuelle','À_racheter','Notes'], rows: [] }
+  };
+  const SheetsAPI = {
+    async getRows(sheetName) {
+      const t = MOCK_DB[sheetName];
+      return { headers: t.headers, rows: t.rows.map((r, i) => ({ ...r, _rowIndex: i + 2 })) };
+    },
+    async appendRow(sheetName, rowObject) {
+      const t = MOCK_DB[sheetName];
+      // Reproduit SheetsAPI.appendRow réel : filtre par en-têtes déclarés.
+      const filtered = {};
+      t.headers.forEach((h) => { filtered[h] = rowObject[h] !== undefined ? rowObject[h] : ''; });
+      t.rows.push(filtered);
+    },
+    async updateRow() {}
+  };
+  const CalendarAPI = { createEvent: async () => {} };
+  function refreshMaladieShortcut() {}
+  window.__alerts = [];
+  window.alert = (msg) => { window.__alerts.push(msg); };
+  window.__errors = [];
+  window.__logs = [];
+  const originalConsoleError = console.error.bind(console);
+  console.error = (...args) => {
+    window.__errors.push(args.map(a => (a && a.stack) ? a.stack : String(a)).join(' | '));
+    originalConsoleError(...args);
+  };
+  const originalConsoleLog = console.log.bind(console);
+  console.log = (...args) => {
+    window.__logs.push(args.map(a => { try { return JSON.stringify(a); } catch (e) { return String(a); } }).join(' '));
+    originalConsoleLog(...args);
+  };
+</script>
+<script src="/js/config.js"></script>
+<script src="/js/date-utils.js"></script>
+<script src="/js/task-reset.js"></script>
+<script src="/js/icons.js"></script>
+<script src="/js/tab-registry.js"></script>
+<script src="/js/tabs/enfant.js"></script>
+<script>
+  (async function run() {
+    const results = [];
+    function log(m) { results.push(m); document.title = 'PROGRESS::' + m; }
+    try {
+      const container = document.getElementById('app-content');
+      const tab = TabRegistry.get('enfant');
+      await tab.render(container);
+      await new Promise((r) => setTimeout(r, 3000));
+
+      // Ajoute l'observation "Bon appétit" / catégorie "Repas", exactement
+      // comme dans le scénario rapporté.
+      const obsInput = container.querySelector('#enfant-suivi-obs-valeur');
+      const catSelect = container.querySelector('#enfant-suivi-obs-categorie');
+      const obsForm = container.querySelector('#enfant-suivi-obs-form');
+      obsInput.value = 'Bon appétit';
+      catSelect.value = 'Repas';
+      obsForm.dispatchEvent(new Event('submit', { cancelable: true }));
+      await new Promise((r) => setTimeout(r, 300));
+
+      const row = MOCK_DB.Enfant_Suivi_Maladie.rows.find((r) => r.Valeur === 'Bon appétit');
+      log('Ligne réellement stockée dans le Sheet (en-tête "Catégorie" accentué): ' + JSON.stringify(row));
+
+      // Déclenche la génération du PDF -> fait tourner getObservationEntries
+      // + buildTemperatureChartImage, qui émettent les logs de diagnostic.
+      const shareBtn = container.querySelector('#enfant-suivi-share-btn');
+      const originalClick = HTMLAnchorElement.prototype.click;
+      HTMLAnchorElement.prototype.click = function () {
+        if (this.download) return;
+        return originalClick.call(this);
+      };
+      shareBtn.click();
+      await new Promise((r) => setTimeout(r, 4000));
+
+      const debugLogs = window.__logs.filter((l) => l.includes('DEBUG'));
+      log('Logs de diagnostic: ' + JSON.stringify(debugLogs));
+      log('Erreurs: ' + JSON.stringify(window.__errors));
+
+      document.title = 'DONE::' + JSON.stringify(results);
+    } catch (err) {
+      document.title = 'ERROR::' + err.message + '::' + err.stack;
+    }
+  })();
+</script>
+</body>
+</html>

@@ -636,21 +636,32 @@
   async function addSuiviEntry(episode, type, valeur, categorie) {
     const id = await nextId(SHEET_SUIVI_MALADIE);
     const user = Auth.getUser();
-    await SheetsAPI.appendRow(SHEET_SUIVI_MALADIE, {
+    const rowObject = {
       'ID': id,
       'Date_heure': new Date().toISOString(),
       'Type': type,
       'Valeur': valeur,
-      // Écrit sous les deux orthographes : SheetsAPI.appendRow ne retient que
-      // les clés qui correspondent à un en-tête réel du Sheet et ignore les
-      // autres silencieusement — si la colonne a été créée "Catégorie" (avec
-      // accent, comme Enfant_Infos) plutôt que "Categorie", la valeur est
-      // quand même écrite au bon endroit, sans dépendre de l'orthographe exacte.
-      'Categorie': categorie || '',
-      'Catégorie': categorie || '',
       'Saisi_par': user ? (user.name || user.email) : '',
       'Episode_ID': episode['ID']
-    });
+    };
+
+    // SheetsAPI.appendRow ne retient, pour chaque clé de rowObject, que
+    // celles qui correspondent MOT POUR MOT à un en-tête réel du Sheet —
+    // écrire sous une orthographe devinée (ex. "Categorie" vs "Catégorie")
+    // ne suffit pas si la colonne réelle diffère encore (accent, casse,
+    // espace). On résout donc l'en-tête RÉEL de la colonne catégorie en le
+    // cherchant dans les en-têtes effectifs du Sheet (normalisés), et on
+    // écrit sous CE nom exact pour garantir la correspondance.
+    if (categorie !== undefined) {
+      const { headers } = await SheetsAPI.getRows(SHEET_SUIVI_MALADIE);
+      const categorieHeader = headers.find((h) => normalizeCategoryKey(h) === 'categorie');
+      // TEMPORAIRE (diagnostic) — à retirer une fois confirmé que la
+      // catégorie est bien écrite dans la bonne colonne du Sheet.
+      console.log('[DEBUG Categorie écriture]', { categorie, headers, categorieHeaderTrouve: categorieHeader });
+      if (categorieHeader) rowObject[categorieHeader] = categorie;
+    }
+
+    await SheetsAPI.appendRow(SHEET_SUIVI_MALADIE, rowObject);
   }
 
   async function onOpenDossier(container) {
