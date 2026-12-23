@@ -255,6 +255,10 @@ async function renderDashboard(container) {
       <div id="dash-today-tasks"><p class="text-muted">Chargement…</p></div>
     </section>
     <section class="card dash-card">
+      <h3>Tube de vape</h3>
+      <div id="dash-vape-content"><p class="text-muted">Chargement…</p></div>
+    </section>
+    <section class="card dash-card">
       <h3>Tâches de la semaine</h3>
       <div id="dash-week-tasks"><p class="text-muted">Chargement…</p></div>
     </section>
@@ -291,6 +295,7 @@ async function renderDashboard(container) {
   renderDashboardWeekEvents();
   renderDashboardWeekends();
   renderDashboardTodayTasks();
+  renderDashboardVapeCharge();
   renderDashboardOccasionnelTasks();
   renderDashboardJardin();
   renderDashboardBricolage();
@@ -946,6 +951,73 @@ async function renderDashboardTodayTasks() {
     console.error(err);
     dailyEl.innerHTML = '<p class="text-muted">Impossible de charger les tâches.</p>';
     weeklyEl.innerHTML = '<p class="text-muted">Impossible de charger les tâches.</p>';
+  }
+}
+
+// Suivi de la charge partagée des tubes de vape : un bouton "Tube en charge"
+// désactivé pendant l'heure qui suit le dernier branchement enregistré,
+// même logique que le blocage du bouton "prochain médicament autorisé" du
+// mode Enfant malade (voir js/tabs/enfant.js, computeMedStatus).
+const VAPE_COOLDOWN_MS = 60 * 60 * 1000;
+
+async function renderDashboardVapeCharge() {
+  const el = document.getElementById('dash-vape-content');
+  try {
+    const { rows } = await SheetsAPI.getRows(CONFIG.SHEETS.VAPE_CHARGE);
+    const last = rows.length > 0 ? rows[rows.length - 1] : null;
+    renderVapeChargeState(el, last);
+  } catch (err) {
+    console.error(err);
+    el.innerHTML = '<p class="text-muted">Impossible de charger le suivi du tube.</p>';
+  }
+}
+
+function renderVapeChargeState(el, lastEntry) {
+  const lastTime = lastEntry ? DateUtils.parseDate(lastEntry['Date_heure']) : null;
+  const elapsedMs = lastTime ? Date.now() - lastTime.getTime() : null;
+  const ok = elapsedMs === null || elapsedMs >= VAPE_COOLDOWN_MS;
+
+  const lastLabel = lastTime
+    ? `Dernier branchement il y a ${formatMinutesLabel(elapsedMs, Math.floor)}`
+    : 'Aucun branchement enregistré';
+  const remainingLabel = !ok
+    ? `<p class="text-muted">Prochain branchement possible dans ${formatMinutesLabel(VAPE_COOLDOWN_MS - elapsedMs, Math.ceil)}</p>`
+    : '';
+
+  el.innerHTML = `
+    <p>${escapeHtml(lastLabel)}</p>
+    ${remainingLabel}
+    <button type="button" class="btn" id="dash-vape-charge-btn" ${ok ? '' : 'disabled'}>Tube en charge</button>
+  `;
+
+  el.querySelector('#dash-vape-charge-btn').addEventListener('click', () => onVapeCharge(el));
+}
+
+// mins < 1 n'est affiché ni "0 minute" (pas assez précis) ni au pluriel par
+// défaut — on force "moins d'une minute" / "1 minute" selon le sens (écoulé
+// vs restant) via l'arrondi fourni par l'appelant (floor pour l'écoulé,
+// ceil pour le restant, pour que "possible dans 0 minute" n'apparaisse
+// jamais pendant que le bouton est encore grisé).
+function formatMinutesLabel(ms, round) {
+  const mins = Math.max(0, round(ms / 60000));
+  if (mins === 0) return "moins d'une minute";
+  return `${mins} minute${mins > 1 ? 's' : ''}`;
+}
+
+async function onVapeCharge(el) {
+  const btn = el.querySelector('#dash-vape-charge-btn');
+  if (btn) btn.disabled = true;
+  try {
+    const user = Auth.getUser();
+    await SheetsAPI.appendRow(CONFIG.SHEETS.VAPE_CHARGE, {
+      'Date_heure': new Date().toISOString(),
+      'Branché_par': user ? (user.name || user.email) : ''
+    });
+    await renderDashboardVapeCharge();
+  } catch (err) {
+    console.error(err);
+    alert("Impossible d'enregistrer ce branchement, réessaie.");
+    if (btn) btn.disabled = false;
   }
 }
 

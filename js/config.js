@@ -21,10 +21,10 @@ const CONFIG = {
     'https://www.googleapis.com/auth/calendar.events'
   ].join(' '),
 
-  // Noms exacts des onglets du Google Sheet (24 onglets — Enfant_Bibliotheque
-  // et Vin_Cessions restent à créer manuellement dans le Sheet : colonnes
-  // ID/Titre/Date_emprunt/Date_retour/Statut pour la première, Date seule
-  // pour la seconde).
+  // Noms exacts des onglets du Google Sheet (25 onglets — Enfant_Bibliotheque,
+  // Vin_Cessions et Vape_Charge restent à créer manuellement dans le Sheet :
+  // colonnes ID/Titre/Date_emprunt/Date_retour/Statut pour la première, Date
+  // seule pour la deuxième, Date_heure/Branché_par pour la troisième).
   SHEETS: {
     CITATIONS: 'Citations',
     MENAGE_TACHES: 'Ménage_Taches',
@@ -51,6 +51,7 @@ const CONFIG = {
     VIN_CESSIONS: 'Vin_Cessions',
     STOCK: 'Stock',
     VEHICULE: 'Véhicule',
-    COMPTEURS: 'Compteurs'
+    COMPTEURS: 'Compteurs',
+    VAPE_CHARGE: 'Vape_Charge'
   }
 };
