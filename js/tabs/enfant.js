@@ -15,6 +15,7 @@
   const SHEET_PROFIL = CONFIG.SHEETS.ENFANT_PROFIL;
 
   const JSPDF_URL = 'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js';
+  const CHARTJS_URL = 'https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js';
 
   // Règles du docteur pour l'alternance Dafalgan/Algifor : 3h minimum entre
   // deux prises quelconques (ce qui permet d'alterner toutes les 3h), 6h
@@ -776,6 +777,36 @@
     return jsPdfLoadPromise;
   }
 
+  // Chart.js sert uniquement à rendre le graphique de température en image
+  // (canvas hors-écran -> PNG -> doc.addImage) : le rendu doit rester correct
+  // à l'impression, donc pas de dépendance à l'interactivité (tooltips,
+  // zoom…), seulement le dessin statique.
+  let chartJsCtorCache = null;
+  let chartJsLoadPromise = null;
+  function loadChartJS() {
+    if (chartJsCtorCache) return Promise.resolve(chartJsCtorCache);
+    if (window.Chart) {
+      chartJsCtorCache = window.Chart;
+      return Promise.resolve(chartJsCtorCache);
+    }
+    if (!chartJsLoadPromise) {
+      chartJsLoadPromise = new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = CHARTJS_URL;
+        script.onload = () => {
+          chartJsCtorCache = window.Chart;
+          resolve(chartJsCtorCache);
+        };
+        script.onerror = () => {
+          chartJsLoadPromise = null;
+          reject(new Error('Impossible de charger la librairie de graphiques.'));
+        };
+        document.head.appendChild(script);
+      });
+    }
+    return chartJsLoadPromise;
+  }
+
   let profileCache = null;
   let profileLoaded = false;
   let profileLoadPromise = null;
@@ -796,6 +827,7 @@
 
   function warmShareDeps() {
     loadJsPDF().catch(() => {});
+    loadChartJS().catch(() => {});
     getEnfantProfile().catch(() => {});
   }
 
@@ -824,12 +856,409 @@
       .replace(/^_+|_+$/g, '');
   }
 
-  function buildDossierPdfBlob(jsPDFCtor, episode, entries, profile) {
+  // ---- Helpers de calcul pour le rapport PDF (résumé, graphique, frise,
+  // synthèse par jour) — séparés de la génération jsPDF elle-même pour rester
+  // testables indépendamment des coordonnées de dessin. ----
+
+  function parseTempValue(raw) {
+    const num = parseFloat(String(raw || '').replace(',', '.'));
+    return isNaN(num) ? null : num;
+  }
+
+  function formatTempLabel(num) {
+    return `${num.toFixed(1).replace('.', ',')}°C`;
+  }
+
+  function formatHourLabel(date) {
+    return date ? date.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }) : '';
+  }
+
+  function formatDurationLabel(ms) {
+    const totalMin = Math.max(0, Math.round(ms / 60000));
+    const days = Math.floor(totalMin / (60 * 24));
+    const hours = Math.floor((totalMin % (60 * 24)) / 60);
+    const minutes = totalMin % 60;
+    const parts = [];
+    if (days > 0) parts.push(`${days} j`);
+    parts.push(`${hours} h`);
+    if (days === 0) parts.push(`${String(minutes).padStart(2, '0')} min`);
+    return parts.join(' ');
+  }
+
+  function getTempEntries(entries) {
+    return entries
+      .filter((e) => e['Type'] === 'Température')
+      .map((e) => ({ time: DateUtils.parseDate(e['Date_heure']), value: parseTempValue(e['Valeur']) }))
+      .filter((t) => t.time && t.value !== null)
+      .sort((a, b) => a.time - b.time);
+  }
+
+  function getMedEntries(entries) {
+    return entries
+      .filter((e) => e['Type'] === 'Médicament')
+      .map((e) => ({ time: DateUtils.parseDate(e['Date_heure']), name: e['Valeur'] }))
+      .filter((m) => m.time)
+      .sort((a, b) => a.time - b.time);
+  }
+
+  function getObservationEntries(entries) {
+    return entries
+      .filter((e) => e['Type'] === 'Observation')
+      .map((e) => ({ time: DateUtils.parseDate(e['Date_heure']), text: e['Valeur'] || '' }))
+      .filter((o) => o.time)
+      .sort((a, b) => a.time - b.time);
+  }
+
+  // Même logique d'alternance que le blocage visuel des boutons "Donner X"
+  // (computeMedStatus) : on la réutilise pour déterminer, parmi les deux
+  // médicaments, lequel sera autorisé en premier (et depuis quand/jusqu'à).
+  function computeNextMedInfo(entries, now) {
+    let best = null;
+    ['Dafalgan', 'Algifor'].forEach((med) => {
+      const status = computeMedStatus(entries, med, now);
+      const atMs = status.ok ? now.getTime() : status.nextAllowed.getTime();
+      if (!best || atMs < best.atMs) {
+        best = { med, atMs, ok: status.ok, nextAllowed: status.nextAllowed };
+      }
+    });
+    return best;
+  }
+
+  function computeSummaryFacts(episode, entries, now) {
+    const temps = getTempEntries(entries);
+    const meds = getMedEntries(entries);
+
+    const currentTemp = temps.length ? temps[temps.length - 1] : null;
+    const maxTemp = temps.reduce((max, t) => (!max || t.value > max.value ? t : max), null);
+    const lastMed = meds.length ? meds[meds.length - 1] : null;
+    const nextMed = computeNextMedInfo(entries, now);
+
+    const openTime = DateUtils.parseDate(episode['Date_ouverture']) || now;
+    const endTime = episode['Date_fermeture'] ? (DateUtils.parseDate(episode['Date_fermeture']) || now) : now;
+    const durationMs = endTime.getTime() - openTime.getTime();
+
+    return { currentTemp, maxTemp, lastMed, nextMed, durationMs };
+  }
+
+  // Déduit un pictogramme/couleur à partir du texte libre de l'observation.
+  // Reste volontairement sobre (pas d'emoji "toilette") puisque le dossier
+  // peut être partagé avec le médecin traitant.
+  function categorizeObservation(text) {
+    const t = String(text || '').toLowerCase();
+    if (/tousse|toux/.test(t)) return { emoji: '🤧', color: '#0ea5e9' };
+    if (/vomi|r[ée]gurgit/.test(t)) return { emoji: '🤮', color: '#16a34a' };
+    if (/refuse|refus|mange pas|n'a pas mang[ée]|app[ée]tit/.test(t)) return { emoji: '🍽️', color: '#f59e0b' };
+    if (/dort|dormi|sommeil|sieste|fatigue|somnole/.test(t)) return { emoji: '😴', color: '#8b5cf6' };
+    return { emoji: '📝', color: '#6b7280' };
+  }
+
+  // Plage temporelle couverte par le rapport : de l'ouverture du dossier à
+  // maintenant (ou à la clôture), en incluant aussi les relevés eux-mêmes
+  // (au cas où l'un d'eux serait antérieur à l'ouverture officielle).
+  function computeTimeDomain(episode, entries, now) {
+    const times = entries
+      .map((e) => DateUtils.parseDate(e['Date_heure']))
+      .filter(Boolean)
+      .map((d) => d.getTime());
+    const openTime = DateUtils.parseDate(episode['Date_ouverture']);
+    if (openTime) times.push(openTime.getTime());
+    const endTime = episode['Date_fermeture'] ? DateUtils.parseDate(episode['Date_fermeture']) : now;
+    if (endTime) times.push(endTime.getTime());
+    if (times.length === 0) return null;
+    let min = Math.min(...times);
+    let max = Math.max(...times);
+    if (min === max) {
+      min -= 30 * 60000;
+      max += 30 * 60000;
+    }
+    return { min, max };
+  }
+
+  function interpolateTempAt(temps, timeMs) {
+    if (temps.length === 0) return null;
+    if (timeMs <= temps[0].time.getTime()) return temps[0].value;
+    const lastT = temps[temps.length - 1];
+    if (timeMs >= lastT.time.getTime()) return lastT.value;
+    for (let i = 0; i < temps.length - 1; i++) {
+      const a = temps[i];
+      const b = temps[i + 1];
+      const at = a.time.getTime();
+      const bt = b.time.getTime();
+      if (timeMs >= at && timeMs <= bt) {
+        const ratio = bt === at ? 0 : (timeMs - at) / (bt - at);
+        return a.value + (b.value - a.value) * ratio;
+      }
+    }
+    return lastT.value;
+  }
+
+  function computeDailySynthesis(entries, domain) {
+    if (!domain) return [];
+    const foodSleepKeywords = /mang|repas|app[ée]tit|biberon|dorm|sommeil|sieste|nuit/i;
+
+    const startDate = new Date(domain.min);
+    startDate.setHours(0, 0, 0, 0);
+    const endDate = new Date(domain.max);
+    endDate.setHours(0, 0, 0, 0);
+
+    const days = [];
+    const cursor = new Date(startDate);
+    while (cursor.getTime() <= endDate.getTime()) {
+      const iso = DateUtils.toISODate(cursor);
+      const dayEntries = entries.filter((e) => isoDateOnly(e['Date_heure']) === iso);
+
+      const temps = dayEntries
+        .filter((e) => e['Type'] === 'Température')
+        .map((e) => parseTempValue(e['Valeur']))
+        .filter((v) => v !== null);
+      const maxTemp = temps.length ? Math.max(...temps) : null;
+
+      const dafalganCount = dayEntries.filter((e) => e['Type'] === 'Médicament' && e['Valeur'] === 'Dafalgan').length;
+      const algiforCount = dayEntries.filter((e) => e['Type'] === 'Médicament' && e['Valeur'] === 'Algifor').length;
+
+      const obsTexts = dayEntries.filter((e) => e['Type'] === 'Observation').map((e) => e['Valeur']).filter(Boolean);
+      const noteLine = obsTexts.filter((t) => foodSleepKeywords.test(t)).join(' · ');
+
+      days.push({ label: formatDate(cursor), maxTemp, dafalganCount, algiforCount, noteLine });
+      cursor.setDate(cursor.getDate() + 1);
+    }
+    return days;
+  }
+
+  // ---- Rendu des deux visuels (graphique température, frise symptômes) en
+  // image : un <canvas> hors-écran dessiné de façon synchrone (animation
+  // désactivée), puis exporté en PNG et inséré dans le PDF via addImage.
+  // Cette approche contourne la limite de jsPDF à ne savoir afficher que des
+  // caractères Latin-1 (les pictogrammes/emoji ne passeraient pas en texte
+  // jsPDF direct, mais s'affichent normalement dans un <canvas> du navigateur. ----
+
+  function createOffscreenCanvas(widthPx, heightPx) {
+    const canvas = document.createElement('canvas');
+    canvas.width = widthPx;
+    canvas.height = heightPx;
+    canvas.style.position = 'fixed';
+    canvas.style.left = '-99999px';
+    canvas.style.top = '0';
+    document.body.appendChild(canvas);
+    return canvas;
+  }
+
+  const CHART_PX_WIDTH = 1200;
+  const CHART_PX_HEIGHT = 480;
+
+  function buildTemperatureChartImage(ChartCtor, temps, meds, domain) {
+    if (!domain || temps.length === 0) return null;
+
+    const canvas = createOffscreenCanvas(CHART_PX_WIDTH, CHART_PX_HEIGHT);
+    let chart = null;
+    try {
+      const values = temps.map((t) => t.value);
+      const minVal = Math.min(...values, 36);
+      const maxVal = Math.max(...values, 38);
+      const yMin = Math.floor((minVal - 0.5) * 2) / 2;
+      const yMax = Math.ceil((maxVal + 0.5) * 2) / 2;
+
+      const spanMs = domain.max - domain.min;
+      const tickFormatter = (ms) => {
+        const d = new Date(ms);
+        return spanMs > 36 * 3600 * 1000
+          ? d.toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+          : d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+      };
+
+      const medPoints = meds.map((m) => ({
+        x: m.time.getTime(),
+        y: interpolateTempAt(temps, m.time.getTime()),
+        name: m.name
+      }));
+
+      // Les noms de médicaments sont dessinés directement sur le graphique
+      // (pas seulement en tooltip) pour rester lisibles sans interaction,
+      // comme demandé pour un rendu correct à l'impression/export PDF.
+      const medLabelPlugin = {
+        id: 'medLabels',
+        afterDatasetsDraw(c) {
+          const meta = c.getDatasetMeta(2);
+          if (!meta || !meta.data) return;
+          const ctx = c.ctx;
+          ctx.save();
+          ctx.font = '600 20px sans-serif';
+          ctx.fillStyle = '#92400e';
+          ctx.textAlign = 'center';
+          meta.data.forEach((point, i) => {
+            const d = medPoints[i];
+            if (!d) return;
+            const offset = 16 + (i % 2) * 22;
+            ctx.fillText(`💊 ${d.name}`, point.x, point.y - offset);
+          });
+          ctx.restore();
+        }
+      };
+
+      chart = new ChartCtor(canvas.getContext('2d'), {
+        type: 'line',
+        data: {
+          datasets: [
+            {
+              label: 'Seuil fièvre (38°C)',
+              data: [{ x: domain.min, y: 38 }, { x: domain.max, y: 38 }],
+              borderColor: '#dc2626',
+              borderDash: [8, 6],
+              borderWidth: 1.5,
+              pointRadius: 0,
+              fill: false,
+              tension: 0,
+              order: 3
+            },
+            {
+              label: 'Température',
+              data: temps.map((t) => ({ x: t.time.getTime(), y: t.value })),
+              borderColor: '#2563eb',
+              backgroundColor: 'rgba(37,99,235,0.08)',
+              pointBackgroundColor: '#2563eb',
+              pointBorderColor: '#2563eb',
+              pointRadius: 4,
+              borderWidth: 2.5,
+              tension: 0.25,
+              spanGaps: true,
+              // Zone rouge clair sur les segments au-dessus du seuil de fièvre.
+              fill: { target: { value: 38 }, above: 'rgba(220,38,38,0.2)', below: 'rgba(37,99,235,0.08)' },
+              order: 2
+            },
+            {
+              type: 'scatter',
+              label: 'Médicament donné',
+              data: medPoints,
+              showLine: false,
+              pointStyle: 'rectRot',
+              radius: 8,
+              backgroundColor: '#f59e0b',
+              borderColor: '#92400e',
+              borderWidth: 1.5,
+              order: 1
+            }
+          ]
+        },
+        options: {
+          responsive: false,
+          animation: false,
+          layout: { padding: { top: 40, right: 20, left: 8, bottom: 4 } },
+          scales: {
+            x: {
+              type: 'linear',
+              min: domain.min,
+              max: domain.max,
+              ticks: { callback: tickFormatter, maxRotation: 0, autoSkip: true, color: '#374151', font: { size: 16 } },
+              title: { display: true, text: 'Heure', font: { size: 16 } },
+              grid: { color: '#e5e7eb' }
+            },
+            y: {
+              min: yMin,
+              max: yMax,
+              ticks: { stepSize: 0.5, color: '#374151', font: { size: 16 } },
+              title: { display: true, text: 'Température (°C)', font: { size: 16 } },
+              grid: { color: '#e5e7eb' }
+            }
+          },
+          plugins: {
+            legend: { display: true, position: 'bottom', labels: { font: { size: 15 }, boxHeight: 12 } },
+            tooltip: { enabled: false }
+          }
+        },
+        plugins: [medLabelPlugin]
+      });
+
+      return { dataUrl: canvas.toDataURL('image/png', 1.0), pxWidth: CHART_PX_WIDTH, pxHeight: CHART_PX_HEIGHT };
+    } finally {
+      if (chart) chart.destroy();
+      canvas.remove();
+    }
+  }
+
+  const TIMELINE_PX_WIDTH = 1200;
+  const TIMELINE_PX_HEIGHT = 280;
+
+  function buildSymptomTimelineImage(observations, domain) {
+    if (!domain || observations.length === 0) return null;
+
+    const canvas = createOffscreenCanvas(TIMELINE_PX_WIDTH, TIMELINE_PX_HEIGHT);
+    try {
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, TIMELINE_PX_WIDTH, TIMELINE_PX_HEIGHT);
+
+      const marginLeft = 40;
+      const marginRight = 40;
+      const lineY = TIMELINE_PX_HEIGHT / 2;
+      const innerWidth = TIMELINE_PX_WIDTH - marginLeft - marginRight;
+
+      ctx.strokeStyle = '#9ca3af';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(marginLeft, lineY);
+      ctx.lineTo(TIMELINE_PX_WIDTH - marginRight, lineY);
+      ctx.stroke();
+
+      const span = (domain.max - domain.min) || 1;
+      const sorted = [...observations].sort((a, b) => a.time - b.time);
+      const laneLastX = { above1: -Infinity, below1: -Infinity };
+      const minGap = 95;
+
+      sorted.forEach((obs, i) => {
+        const x = marginLeft + ((obs.time.getTime() - domain.min) / span) * innerWidth;
+        const wantAbove = i % 2 === 0;
+        const primaryLane = wantAbove ? 'above1' : 'below1';
+        const closeToPrevious = (x - laneLastX[primaryLane]) < minGap;
+        const isAbove = wantAbove;
+        const tier = closeToPrevious ? 2 : 1;
+        laneLastX[primaryLane] = x;
+
+        const dir = isAbove ? -1 : 1;
+        const stemLen = 18 * tier;
+        const { emoji, color } = categorizeObservation(obs.text);
+
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(x, lineY);
+        ctx.lineTo(x, lineY + dir * stemLen);
+        ctx.stroke();
+
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(x, lineY, 6, 0, Math.PI * 2);
+        ctx.fill();
+
+        const emojiY = lineY + dir * (stemLen + 14);
+        ctx.textAlign = 'center';
+        ctx.font = '22px sans-serif';
+        ctx.fillText(emoji, x, emojiY);
+
+        const timeLabel = formatHourLabel(obs.time);
+        const shortText = obs.text.length > 20 ? `${obs.text.slice(0, 19)}…` : obs.text;
+        const timeY = emojiY + dir * 22;
+        ctx.font = '600 15px sans-serif';
+        ctx.fillStyle = '#374151';
+        ctx.fillText(timeLabel, x, timeY);
+        ctx.font = '13px sans-serif';
+        ctx.fillStyle = '#6b7280';
+        ctx.fillText(shortText, x, timeY + dir * 18);
+      });
+
+      return { dataUrl: canvas.toDataURL('image/png', 1.0), pxWidth: TIMELINE_PX_WIDTH, pxHeight: TIMELINE_PX_HEIGHT };
+    } finally {
+      canvas.remove();
+    }
+  }
+
+  function buildDossierPdfBlob(jsPDFCtor, ChartCtor, episode, entries, profile) {
     const doc = new jsPDFCtor({ unit: 'mm', format: 'a4' });
+    const now = new Date();
 
     const marginX = 18;
     const pageWidth = doc.internal.pageSize.getWidth();
     const pageHeight = doc.internal.pageSize.getHeight();
+    const contentWidth = pageWidth - marginX * 2;
     let y = 20;
 
     function ensureSpace(needed) {
@@ -839,15 +1268,40 @@
       }
     }
 
+    function addImageFitWidth(dataUrl, pxWidth, pxHeight, maxHeightMm) {
+      let imgWidth = contentWidth;
+      let imgHeight = imgWidth * (pxHeight / pxWidth);
+      if (maxHeightMm && imgHeight > maxHeightMm) {
+        imgHeight = maxHeightMm;
+        imgWidth = imgHeight * (pxWidth / pxHeight);
+      }
+      ensureSpace(imgHeight + 4);
+      // Compression explicite : sans elle, jsPDF embarque le bitmap quasi
+      // brut et le PDF gonfle à plusieurs Mo (gênant pour un partage
+      // WhatsApp/mail), alors que ces graphiques sont surtout des aplats
+      // blancs qui compressent très bien.
+      doc.addImage(dataUrl, 'PNG', marginX, y, imgWidth, imgHeight, undefined, 'MEDIUM');
+      y += imgHeight + 8;
+    }
+
+    function sectionTitle(label) {
+      ensureSpace(10);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(12);
+      doc.text(label, marginX, y);
+      y += 7;
+    }
+
     const enfantNom = (profile && profile['Nom']) || 'Enfant';
 
+    // ---- En-tête (inchangé) ----
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(16);
     doc.text(`Évolution ${enfantNom}`, marginX, y);
     y += 7;
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(12);
-    doc.text(`${formatDatePdf(episode['Date_ouverture'])} - ${formatDatePdf(new Date())}`, marginX, y);
+    doc.text(`${formatDatePdf(episode['Date_ouverture'])} - ${formatDatePdf(now)}`, marginX, y);
     y += 10;
 
     if (profile) {
@@ -880,10 +1334,127 @@
       }
     }
 
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(12);
-    doc.text('Suivi', marginX, y);
-    y += 8;
+    // ---- 1. Bloc résumé ----
+    const summary = computeSummaryFacts(episode, entries, now);
+    const summaryLines = [];
+    summaryLines.push(summary.currentTemp
+      ? `Température actuelle : ${formatTempLabel(summary.currentTemp.value)} (${formatHourLabel(summary.currentTemp.time)})`
+      : 'Température actuelle : aucune mesure');
+    summaryLines.push(summary.maxTemp
+      ? `Température maximale : ${formatTempLabel(summary.maxTemp.value)} (${formatHourLabel(summary.maxTemp.time)})`
+      : 'Température maximale : aucune mesure');
+    summaryLines.push(`Durée de l'épisode : ${formatDurationLabel(summary.durationMs)}`);
+    summaryLines.push(summary.lastMed
+      ? `Dernier médicament donné : ${summary.lastMed.name} (${formatHourLabel(summary.lastMed.time)})`
+      : 'Dernier médicament donné : aucun');
+    if (summary.nextMed) {
+      summaryLines.push(summary.nextMed.ok
+        ? `Prochain médicament autorisé : ${summary.nextMed.med} — disponible maintenant`
+        : `Prochain médicament autorisé : ${summary.nextMed.med} — à partir de ${formatHourLabel(summary.nextMed.nextAllowed)}`);
+    }
+
+    sectionTitle('Résumé');
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(10.5);
+    const summaryLineHeight = 6;
+    const summaryBoxHeight = summaryLines.length * summaryLineHeight + 6;
+    ensureSpace(summaryBoxHeight);
+    doc.setDrawColor(200);
+    doc.setLineWidth(0.3);
+    doc.setFillColor(248, 249, 251);
+    doc.rect(marginX, y, contentWidth, summaryBoxHeight, 'FD');
+    let summaryY = y + 7;
+    summaryLines.forEach((line) => {
+      doc.text(line, marginX + 4, summaryY);
+      summaryY += summaryLineHeight;
+    });
+    y += summaryBoxHeight + 10;
+
+    // ---- 2. Graphique de température ----
+    const temps = getTempEntries(entries);
+    const meds = getMedEntries(entries);
+    const observations = getObservationEntries(entries);
+    const domain = computeTimeDomain(episode, entries, now);
+
+    sectionTitle('Évolution de la température');
+    if (temps.length > 0 && ChartCtor) {
+      const chartImage = buildTemperatureChartImage(ChartCtor, temps, meds, domain);
+      if (chartImage) {
+        addImageFitWidth(chartImage.dataUrl, chartImage.pxWidth, chartImage.pxHeight, 85);
+      }
+    } else {
+      doc.setFont('helvetica', 'italic');
+      doc.setFontSize(10);
+      ensureSpace(7);
+      doc.text('Aucune mesure de température enregistrée.', marginX, y);
+      y += 10;
+    }
+
+    // ---- 3. Frise chronologique des symptômes ----
+    sectionTitle('Symptômes et observations');
+    if (observations.length > 0) {
+      const timelineImage = buildSymptomTimelineImage(observations, domain);
+      if (timelineImage) {
+        addImageFitWidth(timelineImage.dataUrl, timelineImage.pxWidth, timelineImage.pxHeight, 50);
+      }
+    } else {
+      doc.setFont('helvetica', 'italic');
+      doc.setFontSize(10);
+      ensureSpace(7);
+      doc.text('Aucune observation enregistrée.', marginX, y);
+      y += 10;
+    }
+
+    // ---- 4. Synthèse par jour (si l'épisode dure plus d'un jour) ----
+    const dailySynthesis = computeDailySynthesis(entries, domain);
+    if (dailySynthesis.length > 1) {
+      sectionTitle('Synthèse par jour');
+
+      const col = { date: marginX, temp: marginX + 38, dafalgan: marginX + 64, algifor: marginX + 90, note: marginX + 116 };
+      const noteWidth = pageWidth - marginX - col.note;
+
+      function drawDayHeaderRow() {
+        ensureSpace(8);
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(9);
+        doc.setFillColor(240, 241, 243);
+        doc.rect(marginX, y - 4.5, contentWidth, 7, 'F');
+        doc.text('Jour', col.date, y);
+        doc.text('Temp. max', col.temp, y);
+        doc.text('Dafalgan', col.dafalgan, y);
+        doc.text('Algifor', col.algifor, y);
+        doc.text('Alimentation / sommeil', col.note, y);
+        y += 6.5;
+      }
+
+      drawDayHeaderRow();
+      dailySynthesis.forEach((day) => {
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(9);
+        const noteLines = day.noteLine ? doc.splitTextToSize(day.noteLine, noteWidth) : [''];
+        const rowHeight = Math.max(6, noteLines.length * 4.5 + 1.5);
+        ensureSpace(rowHeight);
+
+        doc.text(day.label, col.date, y);
+        doc.text(day.maxTemp !== null ? formatTempLabel(day.maxTemp) : '—', col.temp, y);
+        doc.text(String(day.dafalganCount), col.dafalgan, y);
+        doc.text(String(day.algiforCount), col.algifor, y);
+        let noteY = y;
+        noteLines.forEach((line) => {
+          doc.text(line, col.note, noteY);
+          noteY += 4.5;
+        });
+
+        y += rowHeight;
+        doc.setDrawColor(230);
+        doc.setLineWidth(0.2);
+        doc.line(marginX, y - 2, pageWidth - marginX, y - 2);
+      });
+      y += 6;
+    }
+
+    // ---- 5. Détail chronologique (liste existante, inchangée) ----
+    sectionTitle('Détail chronologique');
 
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(10);
@@ -949,10 +1520,10 @@
   // Doit rester synchrone jusqu'à l'appel à share() inclus (voir warmShareDeps
   // ci-dessus) : construit le PDF et tente le partage natif, sans passer par
   // aucun await avant navigator.share().
-  function shareOrDownloadDossier(btn, episode, entries, jsPDFCtor, profile) {
+  function shareOrDownloadDossier(btn, episode, entries, jsPDFCtor, ChartCtor, profile) {
     const enfantNom = (profile && profile['Nom']) || 'Enfant';
     const filename = filenameForDossier(episode, enfantNom);
-    const blob = buildDossierPdfBlob(jsPDFCtor, episode, entries, profile);
+    const blob = buildDossierPdfBlob(jsPDFCtor, ChartCtor, episode, entries, profile);
     const file = new File([blob], filename, { type: 'application/pdf' });
 
     if (navigator.canShare && navigator.canShare({ files: [file] })) {
@@ -972,9 +1543,9 @@
   function onShareDossier(container, episode, entries) {
     const btn = container.querySelector('#enfant-suivi-share-btn');
 
-    if (jsPdfCtorCache && profileLoaded) {
+    if (jsPdfCtorCache && profileLoaded && chartJsCtorCache) {
       try {
-        shareOrDownloadDossier(btn, episode, entries, jsPdfCtorCache, profileCache);
+        shareOrDownloadDossier(btn, episode, entries, jsPdfCtorCache, chartJsCtorCache, profileCache);
       } catch (err) {
         console.error(err);
         alert('Impossible de générer le PDF, réessaie.');
@@ -987,10 +1558,10 @@
     // chargements résolus (le geste utilisateur aura expiré), donc on
     // télécharge directement le PDF une fois prêt.
     if (btn) btn.disabled = true;
-    Promise.all([loadJsPDF(), getEnfantProfile()])
-      .then(([jsPDFCtor, profile]) => {
+    Promise.all([loadJsPDF(), loadChartJS(), getEnfantProfile()])
+      .then(([jsPDFCtor, ChartCtor, profile]) => {
         const enfantNom = (profile && profile['Nom']) || 'Enfant';
-        const blob = buildDossierPdfBlob(jsPDFCtor, episode, entries, profile);
+        const blob = buildDossierPdfBlob(jsPDFCtor, ChartCtor, episode, entries, profile);
         downloadBlob(blob, filenameForDossier(episode, enfantNom));
       })
       .catch((err) => {
